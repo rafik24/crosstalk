@@ -41,7 +41,9 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const LANES_DIR = join(homedir(), '.claude', '.cc-listen', 'qwen-lanes');
 export const ALLOWED_TOOL = /^mcp__crosstalk__bus_(send|ack|done|peers)$/;
 
-// Every built-in Qwen Code 0.24.x registers (recon of the 0.24.3 bundle: ToolNames + TOOL_NAME_ALIASES).
+// Every built-in Qwen Code 0.24.x registers (recon of the 0.24.3 bundle: ToolNames + TOOL_NAME_ALIASES),
+// plus the memory tools Qwen Code 0.29.x registers (manage_memory, search_memory) — found by step 4's
+// live-inventory check refusing to start a lane on 0.29.4, not by re-reading the bundle.
 // RE-AUDIT ON EVERY QWEN UPGRADE — and because that will be forgotten, step 4 verifies the live inventory.
 export const BUILTIN_TOOLS = [
   'run_shell_command', 'monitor', 'exec', 'write_file', 'edit', 'replace', 'notebook_edit',
@@ -49,7 +51,7 @@ export const BUILTIN_TOOLS = [
   'web_fetch', 'web_search', 'image_gen',
   'agent', 'task', 'list_agents', 'send_message', 'task_stop', 'task_create', 'task_update', 'task_list',
   'team_create', 'team_delete', 'team_plan_approval', 'request_shutdown', 'create_sub_session',
-  'skill', 'save_memory', 'todo_write', 'enter_plan_mode', 'exit_plan_mode', 'ask_user_question',
+  'skill', 'save_memory', 'manage_memory', 'search_memory', 'todo_write', 'enter_plan_mode', 'exit_plan_mode', 'ask_user_question',
   'tool_search', 'tool_call', 'structured_output', 'cron_create', 'cron_list', 'cron_delete', 'loop_wakeup',
   'enter_worktree', 'exit_worktree', 'workflow', 'artifact', 'record_artifact', 'record_source', 'report_findings', 'display_image',
   'get_goal', 'update_goal', 'propose_goal', 'lsp',
