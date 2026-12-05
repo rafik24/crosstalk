@@ -76,7 +76,7 @@ ok(r.code === 0, '5: Codex apply_patch on estate path with a fresh beacon → al
   const qbeacon = join(listenDir, QID.replace(/[^A-Za-z0-9._-]/g, '_'));
   let q = gate({ session_id: QSID, tool_name: 'write_file', tool_input: { file_path: 'D:/estate/app/core/x.py', content: 'x' } });
   ok(q.code === 2 && /NOT listening/.test(q.err), 'Q1: Qwen write_file on an estate path, no beacon → BLOCKED');
-  ok(/cc-qwen-bridge\.mjs ensure/.test(q.err) && /cc-codex\.mjs wait/.test(q.err) && !/Monitor\(/.test(q.err), 'Q1: block hint is Qwen-aware (bridge ensure + TUI wait fallback, not Monitor)');
+  ok(/node "[^"\\]*cc-qwen-bridge\.mjs" ensure/.test(q.err) && /node "[^"\\]*cc-codex\.mjs" wait/.test(q.err) && !/Monitor\(/.test(q.err), 'Q1: block hint is Qwen-aware (bridge ensure + TUI wait fallback, not Monitor) — quoted, forward slashes, like the Codex hint');
   q = gate({ session_id: QSID, tool_name: 'edit', tool_input: { file_path: 'D:/estate/app/core/x.py', old_string: 'a', new_string: 'b' } });
   ok(q.code === 2, 'Q2: Qwen edit on an estate path, no beacon → BLOCKED');
   q = gate({ session_id: QSID, tool_name: 'write_file', tool_input: { file_path: 'C:/scratch/notes.md', content: 'x' } });

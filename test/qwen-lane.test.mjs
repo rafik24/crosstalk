@@ -57,7 +57,10 @@ ok(inventoryViolations({ tools: [{ name: 'mcp__crosstalk__bus_send_evil' }, { na
 const server = spawn(process.execPath, [SERVER], { env: { ...process.env, PORT: String(PORT), CC_EPOCH: '1', CC_HOST: 'lanehost', CC_DATA_DIR: DATA, MCP_API_KEY: TOKEN }, stdio: 'ignore' });
 const toKill = [];
 try {
-  { const end = Date.now() + 30000; let up = false; while (Date.now() < end && !(up = !!(await whoami(BASE, 1500)))) await sleep(300); if (!up) throw new Error('bus server did not come up'); }
+  // Pass the token explicitly: whoami() otherwise falls back to loadConfig(), which on an enrolled
+  // host reads the REAL ~/.claude/.crosstalk and verifies this test leader's proof against the
+  // wrong token — 3.3.5+ discovery then ignores it and the wait below times out.
+  { const end = Date.now() + 30000; let up = false; while (Date.now() < end && !(up = !!(await whoami(BASE, 1500, TOKEN)))) await sleep(300); if (!up) throw new Error('bus server did not come up'); }
 
   console.log('R refusals');
   for (const [mode, expect] of [['builtin', /run_shell_command, brand_new_tool_from_a_future_release/], ['extra-server', /mcp server searxng/], ['extra-mcp-tool', /mcp__crosstalk__bus_exec/],

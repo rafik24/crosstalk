@@ -63,7 +63,10 @@ ok(TOOLS.every((t) => t.inputSchema.additionalProperties === false), 'every sche
 const server = spawn(process.execPath, [SERVER], { env: { ...process.env, PORT: String(PORT), CC_EPOCH: '1', CC_HOST: 'mcphost', CC_DATA_DIR: DATA, MCP_API_KEY: TOKEN }, stdio: 'ignore' });
 const clients = [];
 try {
-  { const end = Date.now() + 30000; let up = false; while (Date.now() < end && !(up = !!(await whoami(BASE, 1500)))) await sleep(300); if (!up) throw new Error('server did not come up'); }
+  // Pass the token explicitly: whoami() otherwise falls back to loadConfig(), which on an enrolled
+  // host reads the REAL ~/.claude/.crosstalk and verifies this test leader's proof against the
+  // wrong token — 3.3.5+ discovery then ignores it and the wait below times out.
+  { const end = Date.now() + 30000; let up = false; while (Date.now() < end && !(up = !!(await whoami(BASE, 1500, TOKEN)))) await sleep(300); if (!up) throw new Error('server did not come up'); }
   const c = client(); clients.push(c);
   const init = await c.rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } });
   ok(init.result?.serverInfo?.name === 'crosstalk' && init.result.capabilities?.tools, 'initialize → server crosstalk with the tools capability');
