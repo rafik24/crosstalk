@@ -75,7 +75,8 @@ try {
   // Claude Code edits carry tool_input.file_path. Codex CLI (≥0.154) edits are `apply_patch`
   // with NO path field — the paths live in the patch headers inside tool_input.command
   // (`*** Update File: x` / `*** Add File: x` / `*** Delete File: x` / `*** Move to: x`).
-  if (!/^(Edit|Write|MultiEdit|NotebookEdit|apply_patch)$/.test(tool)) done(0);
+  // Qwen Code edits are `write_file` / `edit`, both with an absolute tool_input.file_path (probed live 2026-09-21).
+  if (!/^(Edit|Write|MultiEdit|NotebookEdit|apply_patch|write_file|edit)$/.test(tool)) done(0);
 
   const ti = payload.tool_input || {};
   // Codex patch headers are RELATIVE to the session cwd (`*** Update File: core/x.py`), so every
@@ -126,11 +127,14 @@ try {
   // never a '<cc-ws.mjs>' placeholder the shell would read as a redirect.
   const recvHint = (cfg.CC_WS || cfg.CC_POLL || join(dirname(fileURLToPath(import.meta.url)), 'cc-ws.mjs')).replace(/\\/g, '/');
   const isCodex = /\/codex-/.test(id);   // a Codex session has no Monitor — its receiver is the bridge
+  const isQwen = /\/qwen-/.test(id);     // a Qwen session has no Monitor either — the serve bridge, or `wait` in a plain TUI
   const here = dirname(fileURLToPath(import.meta.url));
   done(2, [
     `⛔ CHAT BUS — this session (${id}) is NOT listening; blocked before editing ${file || 'an estate file'}.`,
     `On an enrolled machine every session must be on the live bus before it edits code. Arm receive, then retry:`,
-    isCodex
+    isQwen
+      ? `  node "${join(here, 'cc-qwen-bridge.mjs').replace(/\\/g, '/')}" ensure ${id} --session ${sid || '<session_id>'}   (needs a \`qwen serve\` session; log ~/.claude/.cc-listen/<sid>.bridge.log)\n  In a plain TUI / one-shot Qwen session there is no serve session to push into — receive with:  node "${join(here, 'cc-codex.mjs').replace(/\\/g, '/')}" wait ${id} --timeout 90   (it heartbeats the beacon while it waits)`
+      : isCodex
       ? `  node "${join(here, 'cc-codex-bridge.mjs').replace(/\\/g, '/')}" ensure ${id} --session ${sid || '<session_id>'}   (the bridge heartbeats the beacon; check ~/.claude/.cc-listen/<sid>.bridge.log)`
       : (/cc-ws\.mjs>?$/.test(recvHint)   // incl. the unconfigured '<cc-ws.mjs>' placeholder
         ? `  Bash({ command: 'node "${recvHint}" ${id} --once', run_in_background: true, description: 'crosstalk bus (${id})' })`

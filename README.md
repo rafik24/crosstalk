@@ -561,10 +561,61 @@ no bridge daemon, no forked receiver. The design was settled live with a pi sess
   `cc-receive.mjs` from the **same** checkout and re-bundle on every crosstalk update (else the host
   drifts off the leader version and the gate locks pi out). See `docs/PI_AGENT.md`.
 
+## Qwen Code on the bus (3.3.6) — a fourth agent class, a lane the launcher owns
+
+Qwen Code is the only class that **cannot** join the way the others do. Its hooks fail open, its
+default approval is an LLM classifier, and there is no setting that says "only these tools exist" —
+so hooking an interactive Qwen session onto the bus would hand a peer a session that can still
+reach the shell. A Qwen lane is therefore a process `cc-qwen-lane.mjs` owns end to end, and the
+operator's interactive Qwen is never enrolled.
+
+**Verified on Qwen Code 0.29.4** against crosstalk 3.3.6. Re-verify on every Qwen upgrade: the
+built-in tool deny list is per-release, and step 4 below is what stops a release that adds a
+built-in from widening a lane silently.
+
+```bash
+node src/cc-qwen-lane.mjs start --topic review     # [--workspace DIR] [--port N] [--model ID]
+node src/cc-qwen-lane.mjs stop  --lane <identity>  # the identity `start` prints
+```
+
+`start` mints `host/qwen-<topic>-<rand8>`, writes a lockdown settings layer, starts `qwen serve`
+on a random loopback port with `--require-auth` and a minted bearer (env, never argv, never on
+disk), creates one session, verifies the live tool inventory, then starts the bridge and — only
+once the bridge has beaten the listen beacon — prints the identity and exits 0. A start that
+fails takes the daemon and the bridge down and removes the session→id mapping, so it never leaves
+a half-started lane behind. `QWEN_BIN` may point at a `*.mjs` file, which is how the tests
+substitute a fake daemon.
+
+**Tool scope — exactly four, and nothing else exists.** The lane sees only
+`mcp__crosstalk__bus_send`, `bus_ack`, `bus_done` and `bus_peers`. Everything else is not merely
+denied but *unregistered*: the lockdown file is handed to Qwen as `QWEN_CODE_SYSTEM_SETTINGS_PATH`,
+the highest-precedence layer, so a project file or an extension cannot re-enable it (the deny list
+is union-merged, and `mcp.allowed` / `permissions.allow` admit the one `crosstalk` MCP server).
+Hooks are off, `approvalMode` stays `default`, and the operator's own `~/.qwen` is untouched — it
+only supplies model providers.
+
+**The inventory is verified live, and there is no override.** Before the bridge starts, the
+launcher reads `GET /workspace/tools` and `GET /workspace/mcp` off the running daemon: any built-in,
+any MCP server other than `crosstalk`, or any tool that is not one of the four above tears the lane
+down with exit 3. `CC_QWEN_UNSAFE_PROFILE=1` changes nothing — the test suite proves it. The bridge
+re-runs the same check at start and on every tick, so a lane that widens *after* starting exits
+rather than keeps going.
+
+Files: `src/cc-qwen-lane.mjs` (launcher + the lockdown profile), `src/cc-qwen-mcp.mjs` (the four
+typed bus tools, identity pinned from the launcher's env), `src/cc-qwen-bridge.mjs` (sinks bus text
+into the serve session). The lockdown lane above has no shell tool, so it does not use
+`src/cc-qwen-shell-gate.mjs`; that is a PreToolUse gate for the separate shell-enabled lane shape,
+defence in depth under POSIX `sh` and explicitly **not** an enforceable security boundary — read
+its header before describing it as one. Lane state lives under
+`~/.claude/.cc-listen/qwen-lanes/<identity>/` (settings, `lane.json`, `bridge.log`,
+`qwen-serve.log`, workspace). Tests: `test/qwen-lane.test.mjs`, `qwen-mcp`, `qwen-bridge`,
+`qwen-shell-gate` — all in `npm run test:unit`.
+
 ## Development
 
 Run the suite with `npm test` = `npm run test:unit` (paths · render · db · rest · server · ws ·
-discovery · supervisor · console · version-gate · listen-gate · codex-bridge · pi-extension; seconds)
+discovery · supervisor · console · version-gate · listen-gate · codex-bridge · pi-extension ·
+qwen-lane · qwen-mcp · qwen-bridge · qwen-shell-gate · known-edges; seconds)
 then `npm run test:fleet` (~8 min: `fleet.test` — real supervisors electing, replicating, being
 killed and promoting, incl. the same-host #35 guard — and `turnplay.test` — three scripted lanes
 playing addressing → claim-lock race → handoff → ACK → done → failover — `replication.test` — the
