@@ -15,8 +15,8 @@ import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir, homedir } from 'node:os';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const GATE = join(__dirname, '..', 'src', 'cc-listen-gate.mjs');
@@ -124,10 +124,30 @@ ok(r.code === 0, '5: Codex apply_patch on estate path with a fresh beacon → al
   writeFileSync(beacon, String(Date.now()));
 }
 
-const { patchPaths } = await import('../src/cc-listen-gate.mjs');
+const { patchPaths, isCodeFile } = await import('../src/cc-listen-gate.mjs');
 const multi = '*** Begin Patch\n*** Update File: core/a.py\n@@\n-x\n+y\n*** Add File: docs/NEW.md\n+hello\n*** Delete File: old.txt\n*** Update File: src/b.ts\n*** Move to: src/c.ts\n@@\n*** End Patch\n';
 assert.deepStrictEqual(patchPaths(multi), ['core/a.py', 'docs/NEW.md', 'old.txt', 'src/b.ts', 'src/c.ts']);
 ok(true, '6: patchPaths parses Update/Add/Delete/Move headers');
+
+// 10 (#72): a work tree under the temp dir is still a work tree. The temp-dir exemption used to
+// run before the work-tree walk and matched by PREFIX, so a checkout in /tmp was invisible to the
+// gate. 9a/9b/9f could not catch it: they target a file inside THIS checkout, so they passed or
+// failed with wherever the suite happened to be cloned. These assertions build their own tree and
+// hold wherever the suite runs.
+{
+  const repo = mkdtempSync(join(tmpdir(), 'cxt-gate-'));
+  mkdirSync(join(repo, '.git'), { recursive: true });          // isCodeFile only stats .git
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  const inTree = join(repo, 'src', 'x.mjs');
+  writeFileSync(inTree, '// hi\n');
+  ok(isCodeFile(inTree), '10: a file inside a work tree that lives under the temp dir is estate code (#72)');
+  const scratch = join(tmpdir(), 'cxt-gate-scratch.txt');
+  ok(!isCodeFile(scratch), '10b: bare scratch in the temp dir, no work tree above it, is still not estate code');
+  // homedir(), not the redirected HOME above: isCodeFile exempts the REAL session memory.
+  ok(!isCodeFile(join(homedir(), '.claude', 'projects', 'x', 'memory', 'note.md')), '10c: the harness session memory stays exempt');
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(scratch, { force: true });
+}
 
 if (failed) { console.error('❌ listen-gate.test FAILED'); process.exit(1); }
 console.log('✅ listen-gate.test: all assertions passed (blocks + allows for Claude Edit AND Codex apply_patch)');

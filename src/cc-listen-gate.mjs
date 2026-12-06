@@ -12,7 +12,7 @@
 // Bypass once (loud): CC_LISTEN_BYPASS=1.
 // ---------------------------------------------------------------------------
 import { readFileSync, statSync, realpathSync, existsSync } from 'node:fs';
-import { homedir, hostname, tmpdir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { join, basename, resolve, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { execSync } from 'node:child_process';
@@ -22,11 +22,16 @@ const FRESH_MS = 45000;                       // cc-poll heartbeats every 20s â†
 function done(code, msg) { if (msg) process.stderr.write(msg + '\n'); process.exit(code); }
 
 // Is this path an "estate file" when no CC_ESTATE scopes the gate? Inside a git work tree, and not
-// under ~/.claude or the temp dir. Exported for the test suite.
+// under ~/.claude. Exported for the test suite.
 export function isCodeFile(f) {
   const n = (s) => String(s).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
   const p = n(f);
-  for (const exempt of [join(homedir(), '.claude'), tmpdir()]) { const e = n(exempt); if (p === e || p.startsWith(e + '/')) return false; }
+  const scratch = n(join(homedir(), '.claude'));
+  if (p === scratch || p.startsWith(scratch + '/')) return false;
+  // The work tree is settled FIRST. Exempting tmpdir() by prefix ahead of this walk (#72) made
+  // every path under the temp dir exempt, so a checkout that lived in /tmp was invisible to the
+  // gate entirely. Scratch outside a work tree needs no exemption of its own: the walk already
+  // returns false for a path with no .git above it.
   let dir = dirname(resolve(f));
   for (let i = 0; i < 64; i++) {
     if (existsSync(join(dir, '.git'))) return true;
