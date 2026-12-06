@@ -28,6 +28,7 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { resolveFast, resolveFull, loadConfig } from './cc-discover.mjs';
 import { revString, pkgVersion } from './cc-rev.mjs';
+import { throughDrain } from './cc-retry.mjs';
 
 const MAX_TEXT = Number(process.env.CC_LANE_MAX_TEXT || 4000);
 const RATE = Number(process.env.CC_LANE_RATE || 12);
@@ -98,18 +99,19 @@ async function main() {
     if (l?.base) base = l.base;
     return base;
   }
-  async function api(path, init, retry = true) {
+  // Retries ONLY an explicit leader drain (503 reason:'draining'), via the shared helper — the same
+  // rule cc-send.mjs uses. It deliberately does NOT replay a request that failed ambiguously: if the
+  // leader committed the write and the response was lost, a second POST would insert a second row
+  // and wake the peer again. /api/messages has no idempotency key, so the caller decides.
+  async function api(path, init) {
     if (!base && !(await leader(true))) throw new Error('no bus leader found');
-    try {
-      const r = await fetch(base + path, { ...init, headers: H, signal: AbortSignal.timeout(8000) });
-      if (r.status === 426) throw new Error('the bus refused this host\'s plugin version (version gate)');
-      if (!r.ok) throw new Error(`bus answered HTTP ${r.status}`);
-      return await r.json();
-    } catch (e) {
-      if (!retry || /version gate/.test(e.message)) throw e;
-      base = null; await leader(true);                      // leader moved (failover) → re-discover once
-      return api(path, init, false);
-    }
+    const r = await throughDrain(
+      () => fetch(base + path, { ...init, headers: H, signal: AbortSignal.timeout(8000) }),
+      async () => { base = (await leader(true)) || base; },                 // leader moved (failover) → re-discover
+      { log });
+    if (r.status === 426) throw new Error('the bus refused this host\'s plugin version (version gate)');
+    if (!r.ok) throw new Error(`bus answered HTTP ${r.status}`);
+    return await r.json();
   }
   async function call(tool, args) {
     const v = validate(tool, args);
@@ -119,7 +121,15 @@ async function main() {
     }
     if (!take()) throw new Error(`rate limit: at most ${RATE} messages per minute from this lane — wait, do not retry in a loop`);
     await api('/api/register', { method: 'POST', body: JSON.stringify({ instance_id: ID, description: process.env.CC_DESC || 'qwen lane', rev: revString(), version: pkgVersion() }) }).catch(() => {});
-    const r = await api('/api/messages', { method: 'POST', body: JSON.stringify({ channel: v.channel, sender: ID, content: v.content, message_type: v.type }) });
+    let r;
+    try {
+      r = await api('/api/messages', { method: 'POST', body: JSON.stringify({ channel: v.channel, sender: ID, content: v.content, message_type: v.type }) });
+    } catch (e) {
+      // The leader may well have committed this before the response was lost. Resending is the one
+      // thing not to do: it would post the same reply/ack/done twice. Report the uncertainty.
+      return `UNCERTAIN — the ${v.type} to #${v.channel} may or may not have been delivered (${e.message}). `
+        + 'It was NOT resent. Check the channel (or bus_peers) before sending anything again, or a duplicate may reach the peer.';
+    }
     return `delivered to #${v.channel} as ${ID} (id ${r.id ?? '?'}, type ${v.type})`;
   }
 

@@ -119,6 +119,35 @@ try {
   r = await c2.call('bus_send', { channel: 'dm-peer', text: 'r4-over-the-limit' });
   ok(r.refused && /rate limit/.test(r.text) && !(await msgs('dm-peer')).some((x) => x.content === 'r4-over-the-limit'), 'the 4th send inside a minute at CC_LANE_RATE=3 is REFUSED and not posted');
 
+  console.log('U an ambiguous write is not replayed');
+  {
+    // The leader may COMMIT a message and then lose the response. Replaying the POST would insert a
+    // second row and wake the peer twice, so the sender must stop and say the delivery is uncertain.
+    // A fake leader that records the write and destroys the socket stands in for exactly that.
+    // CC_DISCOVERY_PROOF=legacy keeps the fake from needing an estate-token proof: this test is
+    // about duplicate delivery, not about discovery authentication.
+    const { createServer } = await import('node:http');
+    let posted = [];
+    const fake = createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/cc/whoami') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ host: 'fake-leader', epoch: 4242, role: 'leader', watermark: 0 })); return; }
+      let body = ''; req.on('data', (ch) => { body += ch; });
+      req.on('end', () => {
+        if (req.method === 'POST' && u.pathname === '/api/messages') { posted.push(JSON.parse(body)); res.destroy(); return; }   // committed, response lost
+        res.setHeader('content-type', 'application/json'); res.end('{}');
+      });
+    });
+    await new Promise((r) => fake.listen(0, '127.0.0.1', r));
+    const fport = fake.address().port;
+    const cf = client({ CC_BASE: `http://127.0.0.1:${fport}`, CC_PORT: String(fport), CC_DISCOVERY_PROOF: 'legacy' }); clients.push(cf);
+    await cf.rpc('initialize', {});
+    r = await cf.call('bus_send', { channel: 'dm-ambiguous', text: 'exactly-once probe', type: 'response' });
+    ok(posted.length === 1, `the write reached the leader exactly once (got ${posted.length}) — it was NOT replayed after the response was lost`);
+    ok(!r.refused && /UNCERTAIN/.test(r.text) && /NOT resent/i.test(r.text), `the lane is told the delivery is uncertain, not "delivered" (${r.text.slice(0, 70)})`);
+    ok(posted[0]?.content === 'exactly-once probe' && posted[0]?.sender === ID, 'the one row that did land is the lane\'s own message');
+    fake.close();
+  }
+
   console.log('X launcher-pinned identity is mandatory');
   const bad = spawn(process.execPath, [MCP], { env: { ...baseEnv }, stdio: ['pipe', 'ignore', 'pipe'] });
   const code = await new Promise((res) => bad.on('exit', res));
