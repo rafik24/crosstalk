@@ -18,7 +18,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync
 import { tmpdir } from 'node:os';
 import { whoami } from '../src/cc-discover.mjs';
 import { pkgVersion } from '../src/cc-rev.mjs';
-import { lockdownSettings, inventoryViolations, BUILTIN_TOOLS } from '../src/cc-qwen-lane.mjs';
+import { lockdownSettings, inventoryViolations, BUILTIN_TOOLS, waitForBridgeAttach } from '../src/cc-qwen-lane.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SERVER = join(__dirname, '..', 'server', 'server.mjs');
@@ -61,6 +61,29 @@ try {
   // host reads the REAL ~/.claude/.crosstalk and verifies this test leader's proof against the
   // wrong token — 3.3.5+ discovery then ignores it and the wait below times out.
   { const end = Date.now() + 30000; let up = false; while (Date.now() < end && !(up = !!(await whoami(BASE, 1500, TOKEN)))) await sleep(300); if (!up) throw new Error('bus server did not come up'); }
+
+  console.log('B bridge readiness');
+  {
+    // The launcher used to print "lane up" the moment it spawned the bridge, so a bridge that died
+    // on its own inventory check — or never reached the bus — left exit 0, a detached daemon and a
+    // session→id file behind. waitForBridgeAttach is the guard; a fake clock keeps it instant.
+    const beacon = join(HOME, 'beacon-test');
+    const nap = async () => {};                                     // no real waiting
+    const write = (v) => writeFileSync(beacon, String(v));
+    const alive = { exitCode: null, signalCode: null };
+    write(Date.now());
+    ok(await waitForBridgeAttach(alive, beacon, { sleep: nap }) === null, 'a bridge that is up and beating the beacon → no failure');
+    ok(/exited during startup/.test(await waitForBridgeAttach({ exitCode: 3, signalCode: null }, beacon, { sleep: nap })), 'a bridge that already died on its inventory check → reported, not "lane up"');
+    rmSync(beacon, { force: true });
+    ok(/did not attach to the bus within 2s/.test(await waitForBridgeAttach(alive, beacon, { sleep: nap, windowMs: 2000 })), 'a bridge that never beats the beacon → reported after the bounded window');
+    write(Date.now() - 120000);
+    ok(/did not attach/.test(await waitForBridgeAttach(alive, beacon, { sleep: nap, windowMs: 1000 })), 'a STALE beacon from an earlier lane does not count as attached');
+    let n = 0;
+    const late = { get exitCode() { return ++n > 1 ? 3 : null; }, signalCode: null };   // alive for the first check, dead by the settle check
+    write(Date.now());
+    ok(/exited right after registering/.test(await waitForBridgeAttach(late, beacon, { sleep: nap, settleMs: 1000 })), 'a bridge that dies just after registering is still a failed start');
+    rmSync(beacon, { force: true });
+  }
 
   console.log('R refusals');
   for (const [mode, expect] of [['builtin', /run_shell_command, brand_new_tool_from_a_future_release/], ['extra-server', /mcp server searxng/], ['extra-mcp-tool', /mcp__crosstalk__bus_exec/],

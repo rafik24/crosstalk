@@ -31,11 +31,12 @@
 // ---------------------------------------------------------------------------
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
-import { mkdirSync, writeFileSync, readFileSync, openSync, rmSync, realpathSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, openSync, rmSync, realpathSync, existsSync, statSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { homedir, hostname } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { beaconPath } from './cc-receive.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const LANES_DIR = join(homedir(), '.claude', '.cc-listen', 'qwen-lanes');
@@ -111,6 +112,38 @@ export async function liveInventory(serve, headers = {}) {
 
 export const bearer = (t) => (t ? { Authorization: 'Bearer ' + t } : {});
 export function freePort() { return new Promise((res, rej) => { const srv = createServer(); srv.listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => res(p)); }); srv.on('error', rej); }); }
+
+// Spawning the bridge is not the bridge being up: it re-runs the inventory check itself and exits 3
+// if that fails, so `start` must not report success while the child is already dead or has never
+// reached the bus. Returns null when the bridge came up, else the reason.
+//
+// What a fresh beacon does and does not prove: cc-receive beats it at the ENTRY of register(),
+// before the leader has accepted anything, so this separates "a bridge that is running" from "one
+// that died on its inventory check" — not "the bus took the registration". Confirming the latter
+// from here would mean querying the roster, which is a larger change than this guard.
+export async function waitForBridgeAttach(bridge, beacon, o = {}) {
+  const windowMs = o.windowMs ?? 30000, settleMs = o.settleMs ?? 1500, tickMs = o.tickMs ?? 500;
+  const nap = o.sleep ?? sleep, now = o.now ?? Date.now;
+  const t0 = now();
+  const fresh = () => {
+    try {
+      const st = statSync(beacon);
+      if (st.mtimeMs < t0 - 5000) return false;                 // a stale beacon from an earlier lane must not pass
+      const beat = Number(readFileSync(beacon, 'utf8').trim());
+      return now() - (Number.isFinite(beat) ? beat : st.mtimeMs) < 45000;
+    } catch { return false; }
+  };
+  const dead = () => bridge.exitCode !== null || bridge.signalCode !== null;
+  const died = () => `the bridge exited during startup (code ${bridge.exitCode}, signal ${bridge.signalCode})`;
+  for (let waited = 0; waited < windowMs && !fresh(); waited += tickMs) {
+    if (dead()) return died();
+    await nap(tickMs);
+  }
+  if (dead()) return died();
+  if (!fresh()) return `the bridge did not attach to the bus within ${Math.round(windowMs / 1000)}s (no fresh beacon at ${beacon})`;
+  await nap(settleMs);                                          // a bridge that dies just after registering is still a failed start
+  return dead() ? `the bridge exited right after registering (code ${bridge.exitCode}, signal ${bridge.signalCode})` : null;
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const slug = (s) => String(s).toLowerCase().replace(/[\s_]+/g, '-').replace(/[^a-z0-9-]/g, '').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'misc';
 
@@ -152,7 +185,20 @@ async function main() {
     { cwd: workspace, env: { ...process.env, QWEN_CODE_SYSTEM_SETTINGS_PATH: settingsPath, QWEN_SERVER_TOKEN: token }, detached: true, stdio: ['ignore', log, log] });
   child.unref();
   const state = { id, servePid: child.pid, serve, workspace, settingsPath };   // the token is never written to disk
-  const abort = (why, code = 3) => { try { process.kill(-child.pid, 'SIGTERM'); } catch { try { process.kill(child.pid, 'SIGTERM'); } catch {} } console.log(`⛔ lane NOT started — ${why}`); process.exit(code); };
+  const laneJson = join(dir, 'lane.json');
+  let bridge = null;                 // set once spawned, so abort() can take it down too
+  let mapping = null;                // the session→id file the listen gate reads
+  const killGroup = (p) => { try { process.kill(-p, 'SIGTERM'); } catch { try { process.kill(p, 'SIGTERM'); } catch {} } };
+  // A start that fails must leave nothing a peer or the listen gate could still act on: no detached
+  // daemon, no bridge, no session mapping, no lane record. The logs stay — they are the diagnosis.
+  const abort = (why, code = 3) => {
+    if (bridge) killGroup(bridge.pid);
+    killGroup(child.pid);
+    if (mapping) { try { rmSync(mapping, { force: true }); } catch {} }
+    try { rmSync(laneJson, { force: true }); } catch {}
+    console.log(`⛔ lane NOT started — ${why}`);
+    process.exit(code);
+  };
   // The responder must be OUR child: alive, answering /health only WITH our minted bearer. A foreign daemon on the
   // port (tokenless, or someone else's token) fails one of the two probes; a child that died leaves nothing to trust.
   let up = false;
@@ -174,12 +220,19 @@ async function main() {
   if (!inv.names.some((n) => ALLOWED_TOOL.test(n))) abort('the crosstalk MCP tools are not registered in the live session (MCP server failed to start?)');
 
   const listen = join(homedir(), '.claude', '.cc-listen'); mkdirSync(listen, { recursive: true });
-  writeFileSync(join(listen, s.sessionId + '.id'), id);
+  mapping = join(listen, s.sessionId + '.id');
+  writeFileSync(mapping, id);
   const blog = openSync(join(dir, 'bridge.log'), 'a');
-  const bridge = spawn(process.execPath, [join(HERE, 'cc-qwen-bridge.mjs'), 'run', id, '--session', s.sessionId, '--serve', serve],
+  bridge = spawn(process.execPath, [join(HERE, 'cc-qwen-bridge.mjs'), 'run', id, '--session', s.sessionId, '--serve', serve],
     { env: { ...process.env, CC_QWEN_REPLY: 'mcp', QWEN_SERVER_TOKEN: token, CC_DESC: `qwen lane: ${topic}` }, detached: true, stdio: ['ignore', blog, blog] });   // the bridge re-verifies the inventory itself
   bridge.unref();
-  writeFileSync(join(dir, 'lane.json'), JSON.stringify({ ...state, sessionId: s.sessionId, bridgePid: bridge.pid, tools: inv.names }, null, 2));
+  writeFileSync(laneJson, JSON.stringify({ ...state, sessionId: s.sessionId, bridgePid: bridge.pid, tools: inv.names }, null, 2));
+
+  // Step 6 — spawning the bridge is not the bridge being up. It re-runs the inventory check itself and
+  // exits 3 if that fails, and it can fail to attach to the bus; until its receiver beats the beacon,
+  // peers would be handing work to a lane that is not listening. Report success only once it has.
+  const why = await waitForBridgeAttach(bridge, beaconPath(id));
+  if (why) abort(`${why} — see ${join(dir, 'bridge.log')}`, 1);
   console.log(`✅ Qwen bus lane up: ${id}\n   serve ${serve} (pid ${child.pid}) · session ${s.sessionId} · bridge pid ${bridge.pid}\n   tools: ${inv.names.join(', ')}\n   dir ${dir}\n   stop: node ${fileURLToPath(import.meta.url)} stop --lane ${id}`);
 }
 
